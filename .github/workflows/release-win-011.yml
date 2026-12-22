@@ -1,0 +1,88 @@
+name: Publish verified Trinity Windows 0.1.11
+on:
+  push:
+    branches: ['release-candidate/win-011-20261222']
+    paths: ['.github/workflows/release-win-011.yml']
+permissions:
+  contents: write
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    container: debian:13
+    timeout-minutes: 12
+    steps:
+      - name: Receive pinned build recipe, reproduce approved artifact, publish exact verified bytes
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          set +x
+          umask 077
+          dir="$(mktemp -d)"
+          trap 'rm -rf "$dir"' EXIT
+          apt-get update -qq >/dev/null
+          apt-get install -y -qq ca-certificates curl openssl nodejs python3 libstdc++6 zlib1g >/dev/null
+          cd "$dir"
+          openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:4096 -out transport.pem 2>/dev/null
+          openssl pkey -in transport.pem -pubout -out transport.pub.pem
+          node - <<'NODE'
+          const fs=require('node:fs');fs.writeFileSync('publish.json',JSON.stringify({message:'One-time public key for approved release build recipe',content:fs.readFileSync('transport.pub.pem').toString('base64'),branch:'release-candidate/win-011-20261222'}));
+          NODE
+          api=https://api.github.com/repos/lenskayalyubov-eng/trinity-downloads
+          curl -fsS -X PUT -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" "$api/contents/release-transport/public-$GITHUB_RUN_ID.pem" --data-binary @publish.json -o /dev/null
+          echo "Ephemeral release transport ready"
+          for i in $(seq 1 36); do
+            if curl -fsS --connect-timeout 4 --max-time 8 -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github.raw+json" "$api/contents/release-transport/recipe-$GITHUB_RUN_ID.json?ref=release-candidate%2Fwin-011-20261222" -o envelope.json 2>/dev/null; then break; fi
+            sleep 7
+          done
+          test -s envelope.json
+          node - <<'NODE'
+          const fs=require('node:fs'),crypto=require('node:crypto');
+          const e=JSON.parse(fs.readFileSync('envelope.json','utf8')),blob=s=>Buffer.from(s,'base64');
+          if(String(e.runId)!==process.env.GITHUB_RUN_ID||e.version!=='0.1.11')throw Error('wrong release envelope');
+          const key=crypto.privateDecrypt({key:fs.readFileSync('transport.pem'),oaepHash:'sha256',padding:crypto.constants.RSA_PKCS1_OAEP_PADDING},blob(e.wrappedKey));
+          const decipher=crypto.createDecipheriv('aes-256-gcm',key,blob(e.iv));decipher.setAuthTag(blob(e.tag));const r=JSON.parse(Buffer.concat([decipher.update(blob(e.ciphertext)),decipher.final()]));
+          const expected={'build-0.1.11.sh':'2b68e67c77af544bc963fbec23e4774daf85effe1a246a01b95b58fd20636fff','patch-native-taskbar.cjs':'dd40faafe6c40ddf30c0d8967c2b14516f3ee43614a2fbd7a2c894b70af4b609'};
+          for(const [name,sha] of Object.entries(expected)){
+            const data=Buffer.from(r[name],'utf8');
+            if(crypto.createHash('sha256').update(data).digest('hex')!==sha)throw Error('recipe fingerprint mismatch');
+            fs.writeFileSync(name,data,{mode:0o600});
+          }
+          key.fill(0);
+          NODE
+          rm transport.pem
+          url=https://deb.debian.org/debian/pool/main/n/nsis
+          curl -fsSL "$url/nsis_3.11-1_amd64.deb" -o nsis.deb
+          curl -fsSL "$url/nsis-common_3.11-1_all.deb" -o common.deb
+          echo 'e6eb6ffb70f0df09e95dedb2d2cf55ad3c2679f7c2ae357d0c00cc4c83178690  nsis.deb' | sha256sum -c
+          echo '103a3284c1a5356efa0aba90fdfc391c3cde8e7df8726377cef0f98471584047  common.deb' | sha256sum -c
+          dpkg-deb -x nsis.deb "$dir/nsis"
+          dpkg-deb -x common.deb "$dir/common"
+          export PATH="$dir/nsis/usr/bin:$PATH"
+          export NSISDIR="$dir/common/usr/share/nsis"
+          curl -fsSL --retry 2 'https://github.com/lenskayalyubov-eng/trinity-downloads/releases/download/v0.1.10-windows/Trinity-Setup-0.1.10-x64.exe' -o original.exe
+          bash build-0.1.11.sh "$dir/original.exe" "$dir/build" >build.log 2>&1 || { echo "Reproduction failed; no release created."; exit 1; }
+          file="$dir/build/Trinity-Setup-0.1.11-x64.exe"
+          test "$(stat -c %s "$file")" = 158453912
+          printf '%s  %s\n' '612106da5caedb47f97bbe40fc70a037de5497c31c0d726a02f0f2065c0857d0' "$file" | sha256sum -c
+          echo "EXACT_ARTIFACT_REPRODUCED"
+          status=$(curl -sS -o existing.json -w '%{http_code}' -H "Authorization: Bearer $GH_TOKEN" "$api/releases/tags/v0.1.11-windows")
+          test "$status" = 404
+          status=$(curl -sS -o tag.json -w '%{http_code}' -H "Authorization: Bearer $GH_TOKEN" "$api/git/ref/tags/v0.1.11-windows")
+          test "$status" = 404
+          node - <<'NODE'
+          const fs=require('node:fs');fs.writeFileSync('release.json',JSON.stringify({tag_name:'v0.1.11-windows',target_commitish:'main',name:'Trinity 0.1.11 for Windows',body:'Исправлено сопоставление идентификатора окна Trinity и ярлыка Windows; приложению назначены фирменные иконки 16×16 и 32×32. Проверено на тестовой Windows. Обновление сохраняет прежний ключ подписи и настройки. Проверка отображения на пользовательских ПК ожидается.',draft:true,prerelease:true,make_latest:'false'}));
+          NODE
+          curl -fsS -X POST -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" "$api/releases" --data-binary @release.json -o created.json
+          id=$(node -p "const j=require('./created.json');if(!j.draft||j.tag_name!=='v0.1.11-windows')throw Error('Unexpected release');j.id")
+          curl -fsS -X POST -H "Authorization: Bearer $GH_TOKEN" -H "Content-Type: application/octet-stream" "https://uploads.github.com/repos/lenskayalyubov-eng/trinity-downloads/releases/$id/assets?name=Trinity-Setup-0.1.11-x64.exe" --data-binary @"$file" -o asset.json
+          node - <<'NODE'
+          const a=require('./asset.json');if(a.name!=='Trinity-Setup-0.1.11-x64.exe'||a.size!==158453912||a.digest!=='sha256:612106da5caedb47f97bbe40fc70a037de5497c31c0d726a02f0f2065c0857d0'||a.state!=='uploaded')throw Error('Upload not verified; release remains draft');
+          console.log('ASSET_VERIFIED='+a.id);
+          NODE
+          curl -fsS -X PATCH -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" "$api/releases/$id" -d '{"draft":false,"prerelease":true,"make_latest":"false"}' -o published.json
+          node - <<'NODE'
+          const r=require('./published.json');if(r.draft||!r.prerelease||r.tag_name!=='v0.1.11-windows')throw Error('release publication unconfirmed');
+          console.log('RELEASE_PUBLISHED='+r.html_url);
+          NODE
